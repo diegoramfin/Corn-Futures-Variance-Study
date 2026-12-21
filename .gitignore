@@ -1,0 +1,11 @@
+/data/
+/.Rproj.user/
+/.Rhistory
+/.RData
+/.Renviron
+/.env*
+.DS_Store
+*_cache/
+*_files/
+*.html
+*.pdf

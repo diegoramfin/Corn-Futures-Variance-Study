@@ -1,0 +1,392 @@
+---
+title: "Seasonal Differences in Corn Futures Return Variance"
+author: "Diego Ramirez"
+date: "12/12/2026"
+output: pdf_document
+---
+
+```{r}
+knitr::opts_chunk$set(echo = TRUE, fig.width = 8, fig.height = 4.5)
+set.seed(363)
+```
+
+## Question
+
+Does the variance of daily open-to-close log returns on corn futures differ during the growing season (**May through October**) and the remaining six months of the year?
+
+- **H0** — Mean return variance is equal in the two seasons.
+- **H1** — Mean return variance differs between seasons.
+
+We use a 5% significance level. We also ask whether the difference persists after accounting for trading volume. We define growing season as the months from May through October, since corn [futures are for dent corn](https://www.cmegroup.com/education/courses/introduction-to-grains-and-oilseeds/learn-about-corn-production-use-and-transportation), not sweet corn. Our research is modeled and focused on the behavior of dent corn. Specifically we're trying to observe if there's any increase in return variance in the months where corn is being grown, all modeling is done ex ante and no changes were done ex post once the results were found.
+
+## Data
+
+`corn_futures_long.csv` contains daily CBOT corn futures prices (`ZC=F`) from Yahoo Finance. We calculate simple and log returns from each day's open and close and express both as percentages.
+
+```{r}
+# Allow knitting from the report folder or running chunks from the project root.
+current_wd <- "."
+#Go up one dir to grab price file from data folder
+price_file <- file.path(current_wd, "..", "data", "raw", "corn_futures_long.csv")
+prices <- read.csv(
+  price_file, skip = 3, header = FALSE,
+  col.names = c("Date", "Close", "High", "Low", "Open", "Volume")
+)
+prices$Date <- as.Date(prices$Date)
+sample_dates <- format(range(prices$Date), "%B %d, %Y")
+```
+
+```{r}
+daily_return <- function(data) {
+  (data$Close - data$Open) / data$Open
+}
+
+log_return <- function(data) {
+  log(data$Close / data$Open)
+}
+
+prices$daily_return <- daily_return(prices) * 100
+prices$log_return <- log_return(prices) * 100
+```
+
+## Describing Data Graphically and Numerically
+
+### Graphically
+
+```{r}
+plot(prices$Date, prices$Close, type = "l", xlab = "Date",
+     ylab = "ZC=F close",
+     main = "Closing price of corn futures, 2000–2026")
+```
+
+The closing price shows pronounced peaks in 2008, 2012 and 2021. The 2008 peak can be attributed to the Great Financial Crisis. The peak in 2011 and 2012 can be attributed to the drought of 2012, more on this [here](https://www.weather.gov/iwx/2012_drought) and [here](https://www.bls.gov/opub/btn/volume-1/impact-of-the-drought-on-corn-exports-paying-the-price.htm). Lastly the peak in 2021 and 2019 is due to the COVID-19 pandemic and crisis. Already with this initial graph, there's a lot that we have learned about corn futures, and that is they are susceptible to exogenous shocks from other financial product meltdowns, such as the GFC, weather events like the drought of 2012, and other worldwide events like the COVID-19 pandemic.
+
+```{r}
+qqnorm(prices$daily_return,
+       main = "Normal Q-Q plot of daily corn futures returns",
+       ylab = "Daily return (%)")
+qqline(prices$daily_return, col = "red")
+```
+
+The QQ plot shows that the daily returns of corn futures do not follow a normal distribution, In fact we can see that the left tail and right tail begin to taper off and there's is curving. Quite typical to see this behavior in return data for any financial product, as returns are not normally distributed and, as we will show, they are leptokurtic since they have heavy tails or fat tails, as colloquially known.
+
+```{r}
+hist(prices$daily_return, breaks = 40, xlab = "Daily return (%)",
+     main = "Histogram of daily corn futures returns")
+
+# Mean
+mean_val <- mean(prices$daily_return)
+abline(v = mean_val, col = "red")
+text(x = mean_val, y = 15, labels = "Mean", col = "red", srt = 90, pos = 3)
+
+# Median
+med_val  <- median(prices$daily_return)
+abline(v = med_val, col = "blue")
+text(x = med_val, y = 20, labels = "Median", col = "blue", srt = 90, pos = 4)
+```
+
+Describing the data graphically here on a histogram informs us on three main things: the shape, center, and spread. Firstly the shape is unimodal. I only see one peak around zero. Therefore we can say that the center of the distribution is the mean. Furthermore the mean can be used because the distribution does not show any skew. I don't see any right skew or left skew. Having defined the shape and center, we move on to the spread. As we can see returns can go from -10% all the way up to 10%. the tails are quite long, which connects to the fact that returns are not normally distributed and have fat tails.
+
+### Numerically
+
+```{r}
+summary_stats <- function(x) {
+  c(fivenum(x), sd(x), mean(x))
+}
+
+numeric_columns <- sapply(prices, is.numeric)
+fivenum_table <- sapply(prices[numeric_columns], summary_stats)
+rownames(fivenum_table) <- c(
+  "Min", "Lower-HQ", "Median", "Upper-HQ", "Max", "Standard Deviation", "Mean"
+)
+
+print(fivenum_table)
+```
+
+The minimum value across close, high, low, and open looks to be quite similar and the max value seems to be also similar for all of them except high standard deviation looks quite similar what is striking to me is how similar the standard deviation is from the close to open it makes me think if there's some sort of behavior. The mean is quite close as well across four values and then when we compare the median and the mean for all of them, they're quite different. But as we said, the distribution is unimodal so we can use the mean as a robust center.
+
+## Cleaning and preparing the data
+
+### Trading days
+
+We keep the full calendar years **2001–2025**, remove duplicate rows and check the open, close and trading volume. Each return uses prices from a single session, so it avoids the overnight price jump when the nearby contract changes.
+
+```{r}
+daily <- subset(prices, Date >= "2001-01-01" & Date <= "2025-12-31")
+daily <- unique(daily)
+daily <- daily[order(daily$Date), ]
+
+print("Do we have repeated days?")
+any(duplicated(prices$Date))
+
+print("What is our date range?")
+range(daily$Date)
+
+print("How many days are we working with?")
+nrow(daily)
+```
+
+### Seasonal variance
+
+Each year contributes two observations. We calculate the sample variance of daily log returns for May–October and for January–April plus November–December. The units are squared percentage points.
+
+```{r}
+# Here we add the year and month for each entry
+daily$year <- factor(format(daily$Date, "%Y"))
+daily$month <- as.integer(format(daily$Date, "%m"))
+
+# Levels of the factor are Growing and Non-Growing seasons.
+# Initially I make a vector of growing and non-growing seasons on the months of the daily data
+season <- ifelse(daily$month %in% 5:10, "Growing", "Non-Growing")
+# Then I map that vector into the actual data frame
+daily$season <- factor(season, levels = c("Non-Growing", "Growing"))
+
+# Function to agreggate the variance per each season in every year
+seasonal_variance <- function(data) {
+  aggregate(
+    x = list(variance = data$log_return),
+    by = data[c("year", "season")],
+    FUN = var
+  )}
+
+# Variance for each season every year
+seasonal <- seasonal_variance(daily)
+str(seasonal)
+
+#Mean of the variance of the season across all years
+season_summary <- data.frame(
+  mean = tapply(seasonal$variance, seasonal$season, mean),
+  median = tapply(seasonal$variance, seasonal$season, median)
+)
+
+print(season_summary)
+
+boxplot(variance ~ season, data = seasonal, xlab = "Season",
+        ylab = "Variance (squared percentage points)", main = "Daily log return variance by season")
+```
+
+These initial results look quite promising. We can see that the median is in fact higher for growing seasons than non-growing seasons, furthermore the mean is also higher for the growing season than the non-growing seasons. We will look into the outliers first.
+
+```{r}
+# grab the nongrowing season rows
+non_growing <- seasonal[seasonal$season == "Non-Growing", ]
+head(non_growing[order(-non_growing$variance), ])
+```
+
+Our number one outlier connects to the initial graph that we made. The first peak which is the Great Financial Crisis of 2008. We can see that the years 2008 and 2009 have the highest variance for a non-growing season, we can also see that the non-growing season of 2011 is quite high, which connects to the 2012 drought. These outliers are not statistical anomalies but are actually insights into the behavior of corn futures they represent a different market regime of high stress and cannot be removed from the analysis simply because they fall outside of the IQR.
+
+### Further study of the gap
+
+We compare the two seasons within each year. The normality check therefore uses the `r nlevels(seasonal$year)` paired differences in variance.
+
+```{r}
+by_year <- tapply(seasonal$variance, list(seasonal$year, seasonal$season), mean)
+yearly_gap <- by_year[, "Growing"] - by_year[, "Non-Growing"]
+mean_gap <- mean(yearly_gap)
+
+print("What is the average gap across all years?")
+print(mean_gap)
+
+years_higher <- sum(yearly_gap > 0)
+print("What is the percentage of years where Growing Season Variance is larger?")
+print(mean(yearly_gap > 0) * 100)
+
+qqnorm(yearly_gap, main = "Yearly variance differences",
+       ylab = "Variance gap (squared percentage points)")
+qqline(yearly_gap, col = "red")
+```
+
+Growing-season variance was higher in `r years_higher` of `r length(yearly_gap)` years (`r mean(yearly_gap > 0) * 100`%). The exceptions were `r paste(names(yearly_gap)[yearly_gap <= 0], collapse = " and ")`. The mean within-year variance gap was `r round(mean_gap, 2)` squared percentage points. We use ANOVA to test the average difference and ANCOVA to adjust for trading volume.
+
+## ANOVA
+
+Year and season are factors. Including year as a block accounts for differences in return variance across years that affect both seasons.
+
+```{r}
+anova_model <- lm(variance ~ year + season, data = seasonal)
+summary(anova_model)
+season_test <- anova(anova_model)
+season_test
+confint(anova_model, "seasonGrowing")
+```
+
+This is a lot of information to look at once so we're going to go through it one by one. Firstly the linear model is a good fit. We can see that the F-statistic of the linear model is 16.2 on 25 and 24 degrees of freedom so the linear regression coefficients does have good explanatory power. The adjusted R-squared is also good at 0.8858. if you go into the coefficients, you can see that the years of high stress (like 2011, 2012, 2021, 2008, and 2009) have a higher coefficient, which makes sense as it connects with the initial peaks that we saw in the first graph.
+
+Looking into the ANOVA model, we can see that the F-values for year and season are high. For season we have 55.472 and then for year we have 14.563, the P value for year and the season is also quite low so we can say that these are statistically significant. What this tells us is that season can explain the variance 55 time much more than random noise so it is without a doubt that variance is different every season. Consequently year explains random variance 14 times as much than random noise, which we can attribute to those exogenous shocks that we first viewed.
+
+All of this is to say we can reject the null hypothesis that there is no difference between the Growing and Non-Growing season across the years. For which we discover the alternative hypothesis that there is in fact a difference between the seasons.
+
+## ANCOVA
+
+### Does trading volume explain the seasonal difference?
+
+We test whether higher trading volume explains the higher growing-season return variance. For each season in each year, we measure mean daily volume in units of 100,000 contracts.
+
+```{r}
+trading <- aggregate(
+  x = list(volume = daily$Volume),
+  by = daily[c("year", "season")],
+  FUN = mean
+)
+trading$volume <- trading$volume / 100000
+seasonal <- merge(seasonal, trading, by = c("year", "season"))
+```
+
+```{r}
+non_growing_line <- lm(variance ~ volume, data = seasonal, subset = season == "Non-Growing")
+growing_line <- lm(variance ~ volume, data = seasonal, subset = season == "Growing")
+
+season_colors <- c(Non_Growing = "black", Growing = "blue")
+
+plot(variance ~ volume, data = seasonal,
+     col = season_colors[seasonal$season], pch = as.numeric(seasonal$season),
+     xlab = "Mean daily volume (100,000 contracts)", ylab = "Variance (squared percentage points)",
+     main = "Return variance and trading volume by season")
+
+abline(non_growing_line, col = season_colors["Non_Growing"])
+abline(growing_line, col = season_colors["Growing"])
+
+legend("topright", legend = names(season_colors), col = season_colors,
+       pch = 1:2, lty = 1, bty = "n")
+```
+
+Across all volume levels we can see it barely matters for both Non-Growing and Growing seasons although the lines do look a bit upwards it is so subtle that there is not visual confirmation. The above graph shows the lines being parallel, there is no difference and they never touch. The above experiment is an sanity check before we do ANCOVA by presenting both slopes to be different and then below verifying if they are equal it allows us to use the ANCOVA model.
+
+### Testing for equal slopes
+
+The plot shows the two fitted lines across years. We include year in both models and test whether adding the volume-by-season interaction improves the fit.
+
+```{r}
+# Here we test two models one with interaction and one without
+ancova_model <- lm(variance ~ year + volume + season, data = seasonal)
+interaction_model <- lm(variance ~ year + volume * season, data = seasonal)
+
+slope_test <- anova(ancova_model, interaction_model)
+slope_test
+```
+
+Adding a volume-by-season interaction did not improve the model fit confirming the the slopes between growing and non-growing season are the same even when accounting for volume, so the increased variance is not simply an artifact of higher summer trading but of the growing season. The statistics show that while the RSS decreased the F value is below 1 and the P value is not significant, the decrease is simply random noise and not an insight.
+
+### Adjusted seasonal difference
+
+We test season after accounting for year and volume. The coefficient table also tests volume after accounting for year and season.
+
+```{r}
+adjusted_test <- anova(ancova_model)
+second_test <- anova(lm(variance ~ year + season + volume, data = seasonal))
+
+adjusted_test["season", ]
+second_test["volume", ]
+
+estimates <- coef(summary(ancova_model))
+estimates[c("volume", "seasonGrowing"), ]
+confint(ancova_model, "seasonGrowing")
+
+```
+
+After adjusting for year and trading volume, growing-season return variance was still higher by `r round(coef(ancova_model)[["seasonGrowing"]], 2)` squared percentage points. Trading volume was not statistically significant after accounting for year and season.
+
+The estimated growing-season gap was slightly larger after adjusting for volume than in the model with year and season alone (`r round(mean_gap, 2)` squared percentage points).
+
+### Residual diagnostics
+
+```{r}
+par(mfrow = c(1, 2))
+plot(ancova_model, which = c(1, 2))
+```
+
+Residuals look great, the are random around zero and form no visual pattern, and the qq plot of the residuals are tightly clustered around the line.
+
+## What might explain the seasonal difference?
+
+### USDA report days
+
+The release calendar combines [WASDE](https://esmis.nal.usda.gov/publication/world-agricultural-supply-and-demand-estimates), [Acreage](https://esmis.nal.usda.gov/publication/acreage), [Grain Stocks](https://esmis.nal.usda.gov/publication/grain-stocks) and [Prospective Plantings](https://esmis.nal.usda.gov/publication/prospective-plantings). We count simultaneous releases once.
+
+```{r}
+# Here we pull a csv build from scrapping all usda historical reports of interest
+reports <- read.csv(file.path(current_wd, "usda_release_dates.csv"))
+
+# Clean date column to match daily return data date format.
+reports$Date <- as.Date(reports$Date)
+
+# We build a subset from the reports where the annual WASDE June report which contains grain forecasts. (A big deal in the corn futures world.)
+acreage_reports <- subset(reports, Report == "Acreage + Grain Stocks")
+
+# New columns a boolean saying if any reports were out that day
+daily$report <- daily$Date %in% reports$Date
+
+# Same as above but for the annual WASDE June report.
+daily$acreage <- daily$Date %in% acreage_reports$Date
+
+# We then categorize days if there was a report or not.
+day_type <- ifelse(daily$report, "USDA release", "Non-Reporting Day")
+
+report_var <- tapply(daily$log_return, list(daily$season, day_type), var)
+round(report_var, 2)
+```
+
+In USDA reporting days there is much more variance generally and whenever it is growing season the variance is the highest. Goes to show that we could potentially attribute the spike in variance for these days due to the report but even when controlling for the days where the USDA reports are not coming out the variance is still high (1.78 vs 2.70).
+
+```{r}
+move_order <- order(abs(daily$log_return), decreasing = TRUE)
+largest_moves <- head(move_order, 4)
+daily[largest_moves, c("Date", "log_return", "acreage")]
+```
+
+As expected, the largest single-session price moves are concentrated around scheduled USDA releases. Three of the four largest absolute daily log returns in the 2001–2025 sample coincided with the annual June Acreage and Grain Stocks report—most notably June 30, 2011, when an unexpected increase in planted acreage drove a -10.55% single-day drop. This concentration is consistent with the variance breakdown above, where pooled variance on USDA release days is roughly three times higher than on non-reporting days in both seasons (8.42 versus 2.70 during the Growing season, and 4.97 versus 1.78 outside it).
+
+These pooled variances combine days across years. In the robustness checks below, we instead calculate the variance gap within each year and then average those gaps. Both comparisons show higher growing-season variance on days without tracked releases.
+
+### The 2012 drought
+
+To put the [2012 drought](https://www.ers.usda.gov/data-products/charts-of-note/76601) in context, we compare June–August 2012 with the same months in other years.
+
+```{r}
+summer <- subset(daily, month %in% 6:8)
+summer_var <- tapply(summer$log_return, summer$year, var)
+other_summers <- summer_var[names(summer_var) != "2012"]
+mean_other_summers <- mean(other_summers)
+drought_summer <- summer_var[["2012"]]
+difference <- (abs(mean_other_summers - drought_summer) /
+                 ((mean_other_summers + drought_summer)/2)*100)
+
+print(c("Other summers" = mean_other_summers, "2012 drought" = drought_summer, "Percentage Difference" = difference))
+```
+
+The difference is 15% between the other summers against the summer of 2012 which was the drought, it is not surprising to see this difference. Is this large or not? Not sure, but it is important to consider that a large directional change will only affected the mean return not the variance, so while the markets were more stressed the real damage was the mean return spiking. By damage we mean traders who were short futures to hedge, if you went long into the crisis you likely made a lot of money.
+
+### Robustness
+
+We recalculate the seasonal variances after each exclusion and repeat the ANOVA. The table gives the growing-season difference and its 95% confidence interval in squared percentage points.
+
+```{r}
+# Recompute each seasonal variance before refitting the same ANOVA.
+season_gap <- function(trading_days) {
+  variances <- seasonal_variance(trading_days)
+  fit <- lm(variance ~ year + season, data = variances)
+  gap <- coef(fit)[["seasonGrowing"]]
+  interval <- confint(fit, "seasonGrowing")
+
+  c(Gap = gap, Lower = interval[1], Upper = interval[2])
+}
+
+all_days <- season_gap(daily)
+no_acreage <- season_gap(subset(daily, !acreage))
+no_reports <- season_gap(subset(daily, !report))
+no_2012 <- season_gap(subset(daily, year != "2012"))
+no_reports_or_2012 <- season_gap(subset(daily, !report & year != "2012"))
+
+results <- rbind(
+  "All days" = all_days,
+  "Excluding June Acreage and Grain Stocks" = no_acreage,
+  "Excluding USDA releases" = no_reports,
+  "Excluding 2012" = no_2012,
+  "Excluding USDA releases and 2012" = no_reports_or_2012
+)
+round(results, 2)
+```
+
+## Verdict
+
+**May–October variance was significantly higher** in both the ANOVA and the ANCOVA. Trading volume explained little of the difference. The gap narrowed when we removed USDA report days, especially the June releases. After excluding all tracked release dates and 2012, the gap was still `r round(no_reports_or_2012["Gap"], 2)` squared percentage points (95% CI `r round(no_reports_or_2012["Lower"], 2)` to `r round(no_reports_or_2012["Upper"], 2)`). We can conclude that variance during the Growing season is in fact higher and is not an artifact of higher trading volume and not a function of weekly reports although variance is even higher whenever reports are involved.
